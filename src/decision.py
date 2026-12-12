@@ -29,6 +29,7 @@ LATCH_WALL_CAP=6.        # safety cap while frames stall; ends as "uncertain", n
 DEADLINE_STEPS=3
 DEADLINE_BEFORE=.3
 DEADLINE_AFTER=2.5
+TRANSIT_DEADLINE_LAST=1.  # transit deadline needs a last badge reading at or below this (s)
 EXTRACTION_WIDGET_PRIORITY=1.   # transit badge ignored this long after a fresh extraction-widget reading
 # Optional "extraction auto-pause" (off by default). While a live extraction
 # countdown or long transit countdown is on screen, NO death lane runs. The
@@ -293,6 +294,18 @@ class DecisionEngine:
         return dict(policy='countdown_deadline_then_ui_absent',source=d['source'],steps=d['steps'],
                     ui_last_seen_vs_zero_ms=round(seen*1000,1),absent_vs_zero_ms=round(gone*1000,1))
 
+    def transit_deadline_window(self,now):
+        """Evidence dict when this UI loss belongs to a transit countdown's end, else None.
+        The countdown must have been read decreasing into its last second (a walk-out
+        mid-countdown leaves an old reading and never qualifies)."""
+        t=self.transfer
+        if (t.kind!='countdown' or t.protected or t.decreases<DEADLINE_STEPS or t.value is None or
+                t.last_badge is None or t.value>TRANSIT_DEADLINE_LAST or self.last_ui_seen is None):return None
+        at=t.last_badge+t.value;seen=self.last_ui_seen-at;gone=now-at
+        if not (-DEADLINE_BEFORE<=seen<=DEADLINE_AFTER and -DEADLINE_BEFORE<=gone<=DEADLINE_AFTER):return None
+        return dict(policy='transit_deadline_then_ui_absent',steps=t.decreases,last_value=t.value,
+                    ui_last_seen_vs_zero_ms=round(seen*1000,1),absent_vs_zero_ms=round(gone*1000,1))
+
     def clear_absence(self):
         self.gate.missing = 0
         self.gate.missing_since = None
@@ -436,6 +449,16 @@ class DecisionEngine:
         fast_transit_watch=(self.transfer.kind=='countdown' and self.transfer.last_badge is not None and
                             now-self.transfer.last_badge<=.4 and transfer_remaining is not None and
                             -.25<=transfer_remaining<=2.)
+        # 2026-12-12 08:13 (inventory open): the badge vanished at 0.2 s and the
+        # loading fade only began ~0.6 s later, after the window above had closed.
+        # A countdown seen progressing into its last second keeps the watch open
+        # until 1.5 s past its expected zero. Observation only, as above.
+        transit_tail_watch=(self.transfer.kind=='countdown' and not self.transfer.protected and
+                            self.transfer.decreases>=2 and self.transfer.value is not None and
+                            self.transfer.value<=1. and transfer_remaining is not None and
+                            -1.5<=transfer_remaining<=0.)
+        near_zero_transit=fast_transit_watch
+        fast_transit_watch=fast_transit_watch or transit_tail_watch
         ui_context=menu_context or ('inventory' if menu_score>=.55 else 'combat' if visible else self.last_ui_context or 'combat')
         ui_changed=(visible or menu_score>=.55) and self.last_ui_context is not None and ui_context!=self.last_ui_context
         self.last_ui_context=ui_context
@@ -484,7 +507,20 @@ class DecisionEngine:
                           event='transfer_loading', play_enabled=False))
             return result
 
-        transit = self.transfer.recent_countdown(now) or fast_transit_watch
+        # Transit countdown deadline (build 77), same timing as the extraction deadline latch:
+        # a fade that starts late, or one the watchers cannot confirm, must not hand the
+        # loading blackout to the death lanes.
+        if absent and not suppress_fade and not ui_changed:
+            window=self.transit_deadline_window(now)
+            if window is not None and self.transfer.confirm_fade(now,dict(window,confirmed=True)):
+                self.clear_absence();self.extraction.reset('transfer_loading');self.fade_pending=None;self.deadline=None
+                events.append(dict(event='transfer_loading',phase=self.transfer.phase,evidence=window,
+                                   countdown_decreases=self.transfer.decreases,last_value=self.transfer.value))
+                result.update(action='transfer_wait',transfer=dict(phase=self.transfer.phase,protected=True,
+                              event='transfer_loading',play_enabled=False))
+                return result
+
+        transit = self.transfer.recent_countdown(now) or near_zero_transit
         if transit:
             self.extraction.reset('transit_countdown');self.fade_pending=None;self.deadline=None
         if fade['confirmed'] and not transit and near_end and not observation_suppressed:
